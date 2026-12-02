@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { askGemini, GEMINI_KEY_STORE, MISSING_GEMINI_KEY_MESSAGE, readGeminiKey } from "@/lib/gemini";
 
 type Mode = "chat" | "code" | "image" | "video";
 type Msg = { role: "user" | "model"; text: string };
@@ -11,30 +12,8 @@ const MODES: { id: Mode; label: string; icon: string }[] = [
   { id: "video", label: "Video studiyasi", icon: "🎬" },
 ];
 
-const SYSTEM: Record<"chat" | "code", string> = {
-  chat: "Sen Super AI — foydali yordamchisan. Doim o'zbek tilida, aniq va tushunarli javob ber. Kerak bo'lsa, eng so'nggi ma'lumotlar uchun Google qidiruvidan foydalan.",
-  code: "Sen tajribali dasturchisan. O'zbek tilida tushuntir. Kodni har doim ```til bloklarida ber. Sayt so'ralsa, bitta to'liq ```html faylida (CSS va JS ichida) ber. Telegram bot so'ralsa, python-telegram-bot yoki aiogram bilan to'liq ishlaydigan kod va ishga tushirish yo'riqnomasini ber.",
-};
-
-const KEY_STORE = "superai.apiKey";
 const THREADS_STORE = "superai.threads";
 const uid = () => Math.random().toString(36).slice(2, 10);
-
-async function askGemini(apiKey: string, mode: "chat" | "code", messages: Msg[]) {
-  const body: Record<string, unknown> = {
-    systemInstruction: { parts: [{ text: SYSTEM[mode] }] },
-    contents: messages.map((m) => ({ role: m.role, parts: [{ text: m.text }] })),
-  };
-  if (mode === "chat") body["tools"] = [{ google_search: {} }];
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
-  );
-  const json = await res.json();
-  if (!res.ok) throw new Error(json?.error?.message ?? `Xatolik ${res.status}`);
-  const parts: { text?: string }[] = json?.candidates?.[0]?.content?.parts ?? [];
-  return parts.map((p) => p.text ?? "").join("") || "Javob bo'sh qaytdi.";
-}
 
 function CopyBtn({ text }: { text: string }) {
   const [ok, setOk] = useState(false);
@@ -93,29 +72,31 @@ function RichText({ text }: { text: string }) {
   );
 }
 
-function ChatView({ thread, apiKey, onUpdate, needKey }: { thread: Thread; apiKey: string; onUpdate: (t: Thread) => void; needKey: () => void }) {
+function ChatView({ thread, onUpdate }: { thread: Thread; onUpdate: (t: Thread) => void }) {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
+  const sendingRef = useRef(false);
   const mode = thread.mode === "code" ? "code" : "chat";
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [thread.messages.length, busy]);
 
   const send = async () => {
     const q = input.trim();
-    if (!q || busy) return;
-    if (!apiKey) { needKey(); return; }
+    if (!q || sendingRef.current) return;
+    if (!readGeminiKey()) { setErr(MISSING_GEMINI_KEY_MESSAGE); return; }
+    sendingRef.current = true;
     const messages: Msg[] = [...thread.messages, { role: "user", text: q }];
     const title = thread.messages.length ? thread.title : q.slice(0, 40);
     onUpdate({ ...thread, title, messages, updatedAt: Date.now() });
     setInput(""); setBusy(true); setErr("");
     try {
-      const reply = await askGemini(apiKey, mode, messages);
+      const reply = await askGemini(mode, messages);
       onUpdate({ ...thread, title, messages: [...messages, { role: "model", text: reply }], updatedAt: Date.now() });
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Noma'lum xatolik");
-    } finally { setBusy(false); }
+    } finally { sendingRef.current = false; setBusy(false); }
   };
 
   const hints = mode === "code"
@@ -262,7 +243,7 @@ export function SuperAI() {
   const [showKey, setShowKey] = useState(false);
 
   useEffect(() => {
-    setApiKey(localStorage.getItem(KEY_STORE) ?? "");
+    setApiKey(readGeminiKey());
     try { setThreads(JSON.parse(localStorage.getItem(THREADS_STORE) ?? "[]") as Thread[]); } catch { /* ignore */ }
   }, []);
 
@@ -278,7 +259,7 @@ export function SuperAI() {
   const current: Thread = active ?? { id: activeId && !threads.some((t) => t.id === activeId) ? activeId : uid(), title: "Yangi suhbat", mode, messages: [], updatedAt: Date.now() };
   if (isChat && current.id !== activeId) queueMicrotask(() => setActiveId(current.id));
 
-  const openSettings = () => { setDraftKey(apiKey); setSettings(true); };
+  const openSettings = () => { setDraftKey(readGeminiKey()); setSettings(true); };
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
@@ -317,7 +298,7 @@ export function SuperAI() {
           <span className={`rounded-full px-2 py-0.5 text-xs ${apiKey ? "bg-secondary text-primary" : "bg-destructive/20 text-destructive"}`}>{apiKey ? "Kalit ulangan" : "Kalit yo'q"}</span>
         </header>
         <div className="min-h-0 flex-1">
-          {isChat && <ChatView key={current.id + mode} thread={current} apiKey={apiKey} onUpdate={upsert} needKey={openSettings} />}
+          {isChat && <ChatView key={current.id + mode} thread={current} onUpdate={upsert} />}
           {mode === "image" && <ImageStudio />}
           {mode === "video" && <VideoStudio />}
         </div>
@@ -337,7 +318,7 @@ export function SuperAI() {
             <p className="text-xs text-muted-foreground">Kalit faqat shu brauzerda saqlanadi. Kalitni aistudio.google.com saytidan olishingiz mumkin.</p>
             <div className="flex justify-end gap-2">
               <button onClick={() => setSettings(false)} className="rounded-xl bg-secondary px-4 py-2 text-sm">Bekor qilish</button>
-              <button onClick={() => { const k = draftKey.trim(); setApiKey(k); localStorage.setItem(KEY_STORE, k); setSettings(false); }} className="rounded-xl bg-grad px-4 py-2 text-sm font-semibold text-primary-foreground">Saqlash</button>
+              <button onClick={() => { const k = draftKey.trim(); localStorage.setItem(GEMINI_KEY_STORE, k); setApiKey(k); setSettings(false); }} className="rounded-xl bg-grad px-4 py-2 text-sm font-semibold text-primary-foreground">Saqlash</button>
             </div>
           </div>
         </div>

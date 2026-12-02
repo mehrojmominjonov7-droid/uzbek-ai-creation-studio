@@ -28,3 +28,5 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+- Centralize the existing browser Gemini request flow in `src/lib/gemini.ts`; this keeps credential reads and quota handling consistent across chat and code modes.
